@@ -182,3 +182,4 @@ cython_debug/
 /frontend/node_modules/
 /.idea/prettier.xml
 /backend/saved/
+.DS_Store

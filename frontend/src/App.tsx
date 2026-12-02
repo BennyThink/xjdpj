@@ -27,31 +27,75 @@ export default function Page() {
   const [key, setKey] = useState<string>(localStorage.getItem("key") || "");
   const [progress, setProgress] = useState(0);
   const [link, setLink] = useState("");
+  const [uploading, setUploading] = useState(false);
+
+  const chunkSize = 8 * 1024 * 1024;
 
   const handleUpload = async () => {
-    const formData = new FormData();
-    formData.append("auth", key);
-    // only one file per upload
-    files.forEach((file) => {
-      formData.append("file", file);
-    });
-
+    const file = files[0];
+    if (!file || uploading) return;
+    setUploading(true);
+    setProgress(0);
+    setLink("");
+    const headers = { "X-Upload-Key": key };
+    const resumeKey = `xjdpj:${file.name}:${file.size}:${file.lastModified}`;
     try {
-      const res = await axios.post("/api/upload", formData, {
-        onUploadProgress: (progressEvent) => {
-          setProgress((progressEvent.progress as number) * 100);
-        },
-      });
+      if (!file.size) throw new Error("Empty files are not supported");
+      let uploadId = localStorage.getItem(resumeKey);
+      let received: number[] = [];
+      if (uploadId) {
+        try {
+          const status = await axios.get(`/api/uploads/${uploadId}`, { headers });
+          if (status.data.filename !== file.name || status.data.size !== file.size || status.data.chunk_size !== chunkSize) {
+            uploadId = null;
+          } else {
+            received = status.data.received;
+          }
+        } catch (error) {
+          if (axios.isAxiosError(error) && error.response?.status === 404) uploadId = null;
+          else throw error;
+        }
+      }
+      if (!uploadId) {
+        const session = await axios.post("/api/uploads", { filename: file.name, size: file.size }, { headers });
+        uploadId = session.data.upload_id;
+        localStorage.setItem(resumeKey, uploadId!);
+      }
+      const completed = new Set<number>(received);
+      const total = Math.ceil(file.size / chunkSize);
+      const pending = Array.from({ length: total }, (_, i) => i).filter((i) => !completed.has(i));
+      const updateProgress = () => {
+        const bytes = [...completed].reduce((sum, i) => sum + Math.min(chunkSize, file.size - i * chunkSize), 0);
+        setProgress((bytes / file.size) * 100);
+      };
+      updateProgress();
+      const sendChunks = async () => {
+        while (pending.length) {
+          const index = pending.shift()!;
+          const start = index * chunkSize;
+          const blob = file.slice(start, Math.min(start + chunkSize, file.size));
+          await axios.put(`/api/uploads/${uploadId}/chunks/${index}`, blob, {
+            headers: { ...headers, "Content-Type": "application/octet-stream" },
+          });
+          completed.add(index);
+          updateProgress();
+        }
+      };
+      await Promise.all([sendChunks(), sendChunks()]);
+      const res = await axios.post(`/api/uploads/${uploadId}/complete`, null, { headers });
+      localStorage.removeItem(resumeKey);
       setLink(res.data.link);
       toaster.create({
         title: "Upload finish!",
         type: "success",
       });
-    } catch (e: any) {
+    } catch (e: unknown) {
       toaster.create({
-        title: e.response.data.message,
+        title: axios.isAxiosError(e) ? (e.response?.data?.message || e.message) : String(e),
         type: "error",
       });
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -126,8 +170,8 @@ export default function Page() {
           </Progress.Root>
         )}
 
-        <Button onClick={handleUpload} disabled={files.length === 0}>
-          Upload
+        <Button onClick={handleUpload} disabled={files.length === 0 || uploading}>
+          {uploading ? "Uploading..." : "Upload"}
         </Button>
       </VStack>
       <Box pos="absolute" top="4" right="4">

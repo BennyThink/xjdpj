@@ -2,13 +2,18 @@
 # coding: utf-8
 
 import asyncio
+import json
 import os
 import pathlib
 import random
 import secrets
+import shutil
 import time
 import uuid
+import fcntl
 from urllib.parse import urlparse
+
+import aiofiles
 
 from sanic import Sanic
 from sanic.exceptions import HeaderNotFound
@@ -20,13 +25,154 @@ from sanic.response import json as json_response
 from sanic.response import raw
 
 app = Sanic("XinJiangDaPanJi")
-app.config.REQUEST_MAX_SIZE = 1024 * 1024 * 1024 * 10
+CHUNK_SIZE = 8 * 1024 * 1024
+MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024
+app.config.REQUEST_MAX_SIZE = CHUNK_SIZE + 1024
 app.config.REQUEST_TIMEOUT = 3600 * 2
 app.config.LOG_LEVEL = "INFO"
 app.config.PROXIES_COUNT = 1
 KEY = os.getenv("KEY")
 SAVED_PATH = pathlib.Path(__name__).parent.joinpath("saved")
 SAVED_PATH.mkdir(exist_ok=True)
+UPLOAD_PATH = SAVED_PATH.parent / "uploads"
+UPLOAD_PATH.mkdir(exist_ok=True)
+
+
+def authorized(request):
+    supplied = request.headers.get("X-Upload-Key", "")
+    return not KEY or secrets.compare_digest(supplied, KEY)
+
+
+def session_path(upload_id):
+    if len(upload_id) != 32 or any(c not in "0123456789abcdef" for c in upload_id):
+        return None
+    path = UPLOAD_PATH / upload_id
+    return path if (path / "meta.json").is_file() else None
+
+
+def session_meta(path):
+    with (path / "meta.json").open() as f:
+        return json.load(f)
+
+
+def expected_size(meta, index):
+    if index < 0 or index >= meta["total_chunks"]:
+        return None
+    return min(CHUNK_SIZE, meta["size"] - index * CHUNK_SIZE)
+
+
+def finish_upload(path, meta):
+    # The lock also serializes a chunk's final rename with completion across workers.
+    with (path / "lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for index in range(meta["total_chunks"]):
+            part = path / f"{index:06d}.part"
+            if not part.is_file() or part.stat().st_size != expected_size(meta, index):
+                return None
+        name = f"{uuid.uuid4().hex}{pathlib.Path(meta['filename']).suffix}"
+        target = SAVED_PATH / name
+        temporary = SAVED_PATH / f"{name}.uploading"
+        try:
+            with temporary.open("wb") as output:
+                for index in range(meta["total_chunks"]):
+                    with (path / f"{index:06d}.part").open("rb") as source:
+                        shutil.copyfileobj(source, output, 1024 * 1024)
+            if temporary.stat().st_size != meta["size"]:
+                return None
+            os.replace(temporary, target)
+            return name
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@app.post("/api/uploads")
+async def create_upload(request: Request):
+    if not authorized(request):
+        return json_response({"message": "Invalid key"}, status=403)
+    data = request.json if request.content_type == "application/json" else None
+    if not isinstance(data, dict):
+        return json_response({"message": "Invalid upload metadata"}, status=400)
+    filename, size = data.get("filename"), data.get("size")
+    if (not isinstance(filename, str) or not filename or len(filename) > 255
+            or pathlib.Path(filename).name != filename or filename in (".", "..")
+            or type(size) is not int or not 0 < size <= MAX_FILE_SIZE):
+        return json_response({"message": "Invalid filename or size"}, status=400)
+    if shutil.disk_usage(SAVED_PATH).free < size * 2:
+        return json_response({"message": "Insufficient disk space"}, status=507)
+    upload_id = uuid.uuid4().hex
+    path = UPLOAD_PATH / upload_id
+    path.mkdir()
+    meta = {"filename": filename, "size": size, "total_chunks": (size + CHUNK_SIZE - 1) // CHUNK_SIZE}
+    (path / "meta.json").write_text(json.dumps(meta))
+    return json_response({"upload_id": upload_id, "chunk_size": CHUNK_SIZE, "total_chunks": meta["total_chunks"]})
+
+
+@app.get("/api/uploads/<upload_id:str>")
+async def upload_status(request: Request, upload_id: str):
+    if not authorized(request):
+        return json_response({"message": "Invalid key"}, status=403)
+    path = session_path(upload_id)
+    if path is None:
+        return json_response({"message": "Upload not found"}, status=404)
+    meta = session_meta(path)
+    received = [i for i in range(meta["total_chunks"])
+                if (path / f"{i:06d}.part").is_file()
+                and (path / f"{i:06d}.part").stat().st_size == expected_size(meta, i)]
+    return json_response({"filename": meta["filename"], "size": meta["size"],
+                          "chunk_size": CHUNK_SIZE, "received": received})
+
+
+@app.put("/api/uploads/<upload_id:str>/chunks/<index:int>", stream=True)
+async def upload_chunk(request: Request, upload_id: str, index: int):
+    if not authorized(request):
+        return json_response({"message": "Invalid key"}, status=403)
+    path = session_path(upload_id)
+    if path is None:
+        return json_response({"message": "Upload not found"}, status=404)
+    meta = session_meta(path)
+    length = expected_size(meta, index)
+    if length is None or request.content_type != "application/octet-stream":
+        return json_response({"message": "Invalid chunk"}, status=400)
+    if request.headers.get("content-length") != str(length):
+        return json_response({"message": "Invalid chunk length"}, status=400)
+    temporary = path / f"{index:06d}.{uuid.uuid4().hex}.tmp"
+    count = 0
+    try:
+        async with aiofiles.open(temporary, "wb") as output:
+            async for data in request.stream:
+                count += len(data)
+                if count > length:
+                    return json_response({"message": "Chunk too large"}, status=413)
+                await output.write(data)
+        if count != length:
+            return json_response({"message": "Incomplete chunk"}, status=400)
+        def commit():
+            with (path / "lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not (path / "meta.json").exists():
+                    return False
+                os.replace(temporary, path / f"{index:06d}.part")
+                return True
+        if not await asyncio.to_thread(commit):
+            return json_response({"message": "Upload expired"}, status=404)
+        return json_response({"received": index})
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.post("/api/uploads/<upload_id:str>/complete")
+async def complete_upload(request: Request, upload_id: str):
+    if not authorized(request):
+        return json_response({"message": "Invalid key"}, status=403)
+    path = session_path(upload_id)
+    if path is None:
+        return json_response({"message": "Upload not found"}, status=404)
+    name = await asyncio.to_thread(finish_upload, path, session_meta(path))
+    if name is None:
+        return json_response({"message": "Missing or invalid chunks"}, status=409)
+    await asyncio.to_thread(shutil.rmtree, path)
+    parsed = urlparse(request.url)
+    return json_response({"link": f"{parsed.scheme}://{parsed.netloc}/saved/{name}"})
 
 
 def generate_fake_text() -> bytes:
@@ -86,27 +232,12 @@ async def download(request: Request, filename: str = ""):
         return raw(generate_fake_text(), status=200)
 
 
-@app.route("/", methods=["POST"], name="upload1")
-@app.route("/api/upload", methods=["POST"], name="upload2")
+@app.route("/", methods=["POST"], name="upload1", stream=True)
+@app.route("/api/upload", methods=["POST"], name="upload2", stream=True)
 async def upload(request: Request):
-    file = request.files.get("file")
-    auth = request.form.get("auth") or request.form.get("key")
-    if KEY and auth != KEY:
+    if not authorized(request):
         return json_response({"message": "Invalid key"}, status=403)
-    if not file or len(file.body) == 0:
-        return json_response({"message": "No file uploaded"}, status=400)
-
-    filepath = pathlib.Path(file.name)
-    saved_name = SAVED_PATH.joinpath(f"{uuid.uuid4().hex}{filepath.suffix}")
-    ip = request.headers.get("CF-Connecting-IP", request.client_ip)
-
-    logger.info("Saving file from %s@%s", ip, file.name)
-    with open(saved_name, "wb") as f:
-        f.write(file.body)
-
-    parsed = urlparse(request.url)
-    base_url = f"{parsed.scheme}://{parsed.netloc}"
-    return json_response({"link": f"{base_url}/{saved_name.as_posix()}"})
+    return json_response({"message": "Use /api/uploads for chunked upload"}, status=410)
 
 
 async def cleanup():
@@ -119,6 +250,9 @@ async def cleanup():
                 if time.time() - item.stat().st_ctime > 2 * 24 * 3600:
                     logger.info("Cleaning up %s", item)
                     item.unlink()
+            for item in UPLOAD_PATH.iterdir():
+                if item.is_dir() and time.time() - item.stat().st_mtime > 24 * 3600:
+                    await asyncio.to_thread(shutil.rmtree, item)
 
 
 app.static("/static", "../frontend/dist/static", name="static")

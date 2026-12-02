@@ -96,15 +96,16 @@ KEY=123 python3 main.py
 
 点击上传，选个鸡块（文件）就行。
 
-### 🌀 CURL 上传（适合命令行厨子）
+### 🌀 命令行上传
 
-```bash
-curl -F "file=@/path/1.mp4" -F "auth=12345" -k -X POST "http://127.0.0.1:44777/"
-```
+网页端按 8 MiB 分片上传，失败后重新选择同一个文件即可续传。密钥通过 `X-Upload-Key` 请求头传递。命令行客户端可按以下 API 实现：
 
-📌 注意：
+1. `POST /api/uploads`，JSON 为 `{"filename":"1.mp4","size":文件字节数}`，返回 `upload_id` 和 `chunk_size`。
+2. `PUT /api/uploads/{upload_id}/chunks/{index}`，请求体为对应分片的原始字节，`Content-Type: application/octet-stream`。
+3. `GET /api/uploads/{upload_id}` 查询已收到的分片编号；重试时跳过这些编号。
+4. `POST /api/uploads/{upload_id}/complete` 完成合并并获取下载链接。
 
-- `auth` 参数需要和你设置的 `KEY` 一致，没设置就随便写点啥或者忽略。
+以上请求均需携带 `X-Upload-Key: 你的KEY`（未设置 KEY 时可省略）。旧的 multipart 上传接口返回 410。
 
 ---
 
@@ -140,7 +141,7 @@ curl -F "file=@/path/1.mp4" -F "auth=12345" -k -X POST "http://127.0.0.1:44777/"
 > 🐔 当前是逐个来，一个个炖，太多一起怕锅炸。但你可以压个 zip 一锅炖。
 
 > ❓ 支持断点续传吗？  
-> 🐔 鸡都是一气呵成炖熟的，我们暂不支持“鸡腿中途冷藏再复热”。
+> 🐔 支持。重新选择相同文件即可继续上传已有任务，未完成的任务会在 24 小时后清理。
 
 > ❓ 怎么保证安全性？  
 > 🐔 不登录、不留名、不记录，只有你和鸡知道。传完记得吃掉。
@@ -192,5 +193,3 @@ curl -F "file=@/path/1.mp4" -F "auth=12345" -k -X POST "http://127.0.0.1:44777/"
 ## 📄 License
 
 MIT，放心用，尽情吃，鸡命自由 ✊
-
- 

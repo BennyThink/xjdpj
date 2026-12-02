@@ -449,8 +449,12 @@ name = "xinjiangdapanji"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "aiofiles" },
     { name = "sanic" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "sanic", specifier = "==25.12.1" }]
+requires-dist = [
+    { name = "aiofiles", specifier = "==25.1.0" },
+    { name = "sanic", specifier = "==25.12.1" },
+]
