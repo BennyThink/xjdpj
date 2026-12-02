@@ -107,6 +107,81 @@ KEY=123 python3 main.py
 
 以上请求均需携带 `X-Upload-Key: 你的KEY`（未设置 KEY 时可省略）。旧的 multipart 上传接口返回 410。
 
+#### curl：上传不超过 8 MiB 的文件
+
+以下示例需要安装 `jq`。把文件路径、服务地址和密钥改成自己的；小文件只需上传编号为 `0` 的分片。
+
+```bash
+FILE=/path/to/1.mp4
+BASE=http://127.0.0.1:44777
+KEY=123
+SIZE=$(wc -c < "$FILE" | tr -d ' ')
+NAME=$(basename "$FILE")
+
+UPLOAD_ID=$(curl -fsS -X POST "$BASE/api/uploads" \
+  -H "X-Upload-Key: $KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg filename "$NAME" --argjson size "$SIZE" \
+    '{filename: $filename, size: $size}')" | jq -r .upload_id)
+
+curl -fsS -X PUT "$BASE/api/uploads/$UPLOAD_ID/chunks/0" \
+  -H "X-Upload-Key: $KEY" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @"$FILE"
+
+curl -fsS -X POST "$BASE/api/uploads/$UPLOAD_ID/complete" \
+  -H "X-Upload-Key: $KEY"
+```
+
+最后一个命令返回包含 `link` 的 JSON。文件超过 8 MiB 时请使用下面的 Python 示例。
+
+#### Python：只用标准库，适用于大文件
+
+保存为 `upload.py`，运行 `python3 upload.py /path/to/1.mp4`：
+
+```python
+import json
+import sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+BASE = "http://127.0.0.1:44777"
+KEY = "123"  # 服务端没设置 KEY 时可留空
+CHUNK_SIZE = 8 * 1024 * 1024
+
+
+def api(method, path, data=None, content_type=None):
+    headers = {"X-Upload-Key": KEY}
+    if content_type:
+        headers["Content-Type"] = content_type
+    request = Request(BASE + path, data=data, headers=headers, method=method)
+    with urlopen(request, timeout=3600) as response:
+        return json.load(response)
+
+
+file = Path(sys.argv[1])
+size = file.stat().st_size
+metadata = json.dumps({"filename": file.name, "size": size}).encode()
+session = api("POST", "/api/uploads", metadata, "application/json")
+upload_id = session["upload_id"]
+
+with file.open("rb") as source:
+    for index in range(session["total_chunks"]):
+        chunk = source.read(CHUNK_SIZE)
+        api(
+            "PUT",
+            f"/api/uploads/{upload_id}/chunks/{index}",
+            chunk,
+            "application/octet-stream",
+        )
+        print(f"已上传 {index + 1}/{session['total_chunks']} 片")
+
+result = api("POST", f"/api/uploads/{upload_id}/complete", b"")
+print("下载链接：", result["link"])
+```
+
+这个简版脚本会逐片读取文件，单次只在内存中保存一个分片。若运行中断，重新运行会创建新的上传任务；网页端则支持续传。
+
 ---
 
 ## 📥 下载方式
