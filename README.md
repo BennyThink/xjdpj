@@ -100,6 +100,27 @@ KEY=123 python3 main.py
 
 网页端按 8 MiB 分片上传，失败后重新选择同一个文件即可续传。密钥通过 `X-Upload-Key` 请求头传递。命令行客户端可按以下 API 实现：
 
+#### xjdpj 命令行工具
+
+仓库中的 [`cli/`](cli/) 是独立的纯标准库客户端。发布到 PyPI 后可用 `pip install xjdpj` 或 `uvx xjdpj 1.mp4`；发布前可从仓库本地安装：
+
+```bash
+python3 -m pip install ./cli
+xjdpj 1.mp4 --host https://your-server.example --key your-key
+```
+
+也可用环境变量避免每次输入参数：
+
+```bash
+export XJDPJ_HOST=https://your-server.example
+export XJDPJ_KEY=your-key
+xjdpj 1.mp4
+```
+
+工具逐片上传，完成后在标准输出打印下载链接。中断时会在标准错误输出显示上传 ID，使用 `xjdpj 1.mp4 --upload-id ID` 可继续传剩余分片。传入 `--key` 时，密钥可能出现在命令历史和进程列表中；共享机器建议使用环境变量。
+
+#### 上传 API
+
 1. `POST /api/uploads`，JSON 为 `{"filename":"1.mp4","size":文件字节数}`，返回 `upload_id` 和 `chunk_size`。
 2. `PUT /api/uploads/{upload_id}/chunks/{index}`，请求体为对应分片的原始字节，`Content-Type: application/octet-stream`。
 3. `GET /api/uploads/{upload_id}` 查询已收到的分片编号；重试时跳过这些编号。

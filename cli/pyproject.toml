@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xjdpj"
+version = "0.1.0"
+description = "Command-line uploader for XinJiangDaPanJi"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Benny", email = "benny.think@gmail.com" }]
+dependencies = []
+
+[project.scripts]
+xjdpj = "xjdpj.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
