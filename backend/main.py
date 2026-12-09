@@ -69,7 +69,7 @@ def finish_upload(path, meta):
             part = path / f"{index:06d}.part"
             if not part.is_file() or part.stat().st_size != expected_size(meta, index):
                 return None
-        name = f"{uuid.uuid4().hex}{pathlib.Path(meta['filename']).suffix}"
+        name = f"{uuid.uuid4().hex[-12:]}{pathlib.Path(meta['filename']).suffix}"
         target = SAVED_PATH / name
         temporary = SAVED_PATH / f"{name}.uploading"
         try:
